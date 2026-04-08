@@ -31,6 +31,7 @@ import com.example.ideaai.acp.model.AcpRunnerProfile
 import com.example.ideaai.acp.tooling.AcpToolActionService
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.service
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.ui.Messages
 import kotlinx.coroutines.CoroutineScope
@@ -57,6 +58,7 @@ import kotlin.io.path.createDirectories
 class CliAcpExecutor(
     private val project: Project,
 ) : AcpExecutor {
+    private val log = Logger.getInstance(CliAcpExecutor::class.java)
     private val toolActionService = project.service<AcpToolActionService>()
     private val prettyJson = Json { prettyPrint = true; prettyPrintIndent = "  " }
     private val writeToolCallIds = ConcurrentHashMap.newKeySet<String>()
@@ -82,6 +84,7 @@ class CliAcpExecutor(
         }
 
         return runCatching {
+            log.info("ACP executePrompt started: profile='${profile.name}', promptLength=${prompt.length}")
             ensureConnected(profile)
             ensureInitialized(profile)
             ensureSession(profile)
@@ -90,7 +93,27 @@ class CliAcpExecutor(
             runBlocking {
                 withTimeout(profile.timeoutSeconds * 1000L) {
                     currentDeltaConsumer = onDelta
+                    if (profile.debugToolEvents) {
+                        onDelta(
+                            debugBlockMarker(
+                                title = "DEBUG PROMPT START",
+                                details = "profile: ${profile.name}\npromptLength: ${prompt.length}",
+                            ),
+                        )
+                    }
                     activeSession.prompt(listOf(ContentBlock.Text(prompt.trim()))).collect { event ->
+                        if (profile.debugToolEvents) {
+                            val eventKind = when (event) {
+                                is Event.SessionUpdateEvent -> "SessionUpdateEvent"
+                                is Event.PromptResponseEvent -> "PromptResponseEvent"
+                            }
+                            onDelta(
+                                debugBlockMarker(
+                                    title = "DEBUG EVENT: $eventKind",
+                                    details = "timestampMs: ${System.currentTimeMillis()}",
+                                ),
+                            )
+                        }
                         when (event) {
                             is Event.SessionUpdateEvent -> handleSessionUpdate(event.update, onDelta, profile.debugToolEvents)
                             is Event.PromptResponseEvent -> {
@@ -100,7 +123,9 @@ class CliAcpExecutor(
                     }
                 }
             }
+            log.info("ACP executePrompt completed successfully: profile='${profile.name}'")
         }.onFailure {
+            log.warn("ACP executePrompt failed: ${it.message}", it)
             resetConnection()
         }.also {
             currentDeltaConsumer = null
@@ -129,6 +154,7 @@ class CliAcpExecutor(
             .directory(workingDir)
             .redirectError(ProcessBuilder.Redirect.INHERIT)
             .start()
+        log.info("ACP process started: pid=${started.pid()}, command='${command.joinToString(" ")}'")
 
         val newScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
         val transport = StdioTransport(
@@ -181,10 +207,12 @@ class CliAcpExecutor(
                 IdeClientSessionOperations(
                     project = project,
                     toolActionService = toolActionService,
+                    debugToolEvents = profile.debugToolEvents,
                 ) { marker ->
                     currentDeltaConsumer?.invoke(marker)
                 }
             }
+            log.info("ACP session created: cwd='$cwd'")
         }
     }
 
@@ -405,6 +433,7 @@ class CliAcpExecutor(
     }
 
     private fun resetConnection() {
+        log.info("ACP resetConnection invoked")
         runCatching { protocol?.close() }
         runCatching { scope?.cancel("ACP reset") }
         runCatching {
@@ -501,8 +530,10 @@ class CliAcpExecutor(
 private class IdeClientSessionOperations(
     private val project: Project,
     private val toolActionService: AcpToolActionService,
+    private val debugToolEvents: Boolean,
     private val onToolUiMarker: (String) -> Unit,
 ) : ClientSessionOperations, FileSystemOperations {
+    private val log = Logger.getInstance(IdeClientSessionOperations::class.java)
     private val terminals = ConcurrentHashMap<String, ManagedTerminal>()
 
     override suspend fun requestPermissions(
@@ -513,11 +544,34 @@ private class IdeClientSessionOperations(
         if (permissions.isEmpty()) {
             return RequestPermissionResponse(RequestPermissionOutcome.Cancelled, _meta)
         }
+        emitToolBlock(
+            title = "Permission request",
+            details = buildString {
+                append("tool: ${toolCall.title ?: "unknown"}\n")
+                append("options:\n")
+                permissions.forEach { option ->
+                    append("- ${option.kind}: ${option.name}\n")
+                }
+            },
+        )
+        log.info("ACP permission request: tool='${toolCall.title}', options=${permissions.size}")
+        emitDebug(
+            title = "DEBUG PERMISSION REQUEST",
+            details = buildString {
+                append("tool: ${toolCall.title ?: "unknown"}\n")
+                append("toolCallId: ${toolCall.toolCallId}\n")
+                append("options: ${permissions.size}")
+            },
+        )
 
         val selectedOption = askPermissionOption(
             title = "ACP Permission Request",
             message = formatPermissionMessage(toolCall),
             permissions = permissions,
+        )
+        emitDebug(
+            title = "DEBUG PERMISSION DECISION",
+            details = selectedOption?.let { "selected: ${it.kind}:${it.name}" } ?: "selected: cancelled",
         )
 
         return if (selectedOption != null) {
@@ -749,6 +803,10 @@ private class IdeClientSessionOperations(
         message: String,
         permissions: List<PermissionOption>,
     ): PermissionOption? {
+        emitDebug(
+            title = "DEBUG OPEN DIALOG",
+            details = "type: permission-options\ntitle: $title",
+        )
         var selected: PermissionOption? = null
         runOnEdtAndWait {
             val optionLabels = permissions.map { permission ->
@@ -772,6 +830,10 @@ private class IdeClientSessionOperations(
                 selected = permissions[chosenIndex]
             }
         }
+        log.info(
+            if (selected != null) "ACP permission decision: ${selected?.kind}:${selected?.name}"
+            else "ACP permission decision: cancelled",
+        )
         return selected
     }
 
@@ -823,6 +885,10 @@ private class IdeClientSessionOperations(
     }
 
     private fun askAllowDeny(title: String, message: String): Boolean {
+        emitDebug(
+            title = "DEBUG OPEN DIALOG",
+            details = "type: allow-deny\ntitle: $title",
+        )
         var allowed = false
         runOnEdtAndWait {
             val result = Messages.showYesNoDialog(
@@ -851,6 +917,13 @@ private class IdeClientSessionOperations(
         val encodedTitle = Base64.getEncoder().encodeToString(title.toByteArray(StandardCharsets.UTF_8))
         val encodedDetails = Base64.getEncoder().encodeToString(details.toByteArray(StandardCharsets.UTF_8))
         onToolUiMarker("[[ACP_TOOL_BLOCK|$encodedTitle|$encodedDetails]]")
+    }
+
+    private fun emitDebug(title: String, details: String) {
+        if (!debugToolEvents) return
+        val encodedTitle = Base64.getEncoder().encodeToString(title.toByteArray(StandardCharsets.UTF_8))
+        val encodedDetails = Base64.getEncoder().encodeToString(details.toByteArray(StandardCharsets.UTF_8))
+        onToolUiMarker("[[ACP_DEBUG_BLOCK|$encodedTitle|$encodedDetails]]")
     }
 
     private fun buildAddedPreview(before: String, after: String): String {

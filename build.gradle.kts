@@ -3,8 +3,8 @@ plugins {
     id("org.jetbrains.intellij.platform") version "2.2.1"
 }
 
-group = "com.example.ideaai"
-version = "0.1.1"
+group = "io.vladislav.acpchat"
+version = "0.1.2"
 val pluginVersion = version.toString()
 
 repositories {
@@ -25,14 +25,15 @@ dependencies {
 }
 
 kotlin {
-    jvmToolchain(17)
+    jvmToolchain(21)
 }
 
 intellijPlatform {
     pluginConfiguration {
-        id = "com.example.ideaai"
-        name = "Idea AI Helper"
+        id = "io.vladislav.acpchat"
+        name = "ACP Chat Helper"
         version = project.version.toString()
+        description = "ACP-first IntelliJ plugin with chat, consent, and structured tool event timeline."
 
         ideaVersion {
             sinceBuild = "251"

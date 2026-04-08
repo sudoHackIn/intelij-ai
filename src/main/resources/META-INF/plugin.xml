@@ -1,10 +1,10 @@
 <idea-plugin>
-    <id>com.example.ideaai</id>
-    <name>Idea AI Helper</name>
+    <id>io.vladislav.acpchat</id>
+    <name>ACP Chat Helper</name>
     <vendor email="vladislav@example.com">Vladislav</vendor>
 
     <description><![CDATA[
-        ACP-only IntelliJ plugin skeleton.
+        ACP-first IntelliJ plugin with chat, consent, and structured tool event timeline.
     ]]></description>
 
     <depends>com.intellij.modules.platform</depends>
@@ -21,5 +21,6 @@
                                  instance="com.example.ideaai.acp.settings.AcpSettingsConfigurable"/>
 
         <projectService serviceImplementation="com.example.ideaai.acp.session.AcpChatSessionService"/>
+        <projectService serviceImplementation="com.example.ideaai.acp.ui.ConsentManager"/>
     </extensions>
 </idea-plugin>
