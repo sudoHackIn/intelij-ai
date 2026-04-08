@@ -18,8 +18,9 @@ dependencies {
     implementation("com.agentclientprotocol:acp-jvm:0.16.5")
 
     intellijPlatform {
-        intellijIdeaCommunity("2025.1.7")
+        intellijIdeaUltimate("2025.1.7")
         bundledPlugin("com.intellij.java")
+        plugin("com.intellij.ml.llm:261.22158.366")
         testFramework(org.jetbrains.intellij.platform.gradle.TestFrameworkType.Platform)
     }
 }
