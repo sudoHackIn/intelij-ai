@@ -1,0 +1,25 @@
+<idea-plugin>
+    <id>com.example.ideaai</id>
+    <name>Idea AI Helper</name>
+    <vendor email="vladislav@example.com">Vladislav</vendor>
+
+    <description><![CDATA[
+        ACP-only IntelliJ plugin skeleton.
+    ]]></description>
+
+    <depends>com.intellij.modules.platform</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <toolWindow id="ACP Chat"
+                    factoryClass="com.example.ideaai.acp.ui.AcpChatToolWindowFactory"
+                    anchor="right"
+                    canCloseContents="false"/>
+
+        <applicationConfigurable id="com.example.ideaai.acp.settings"
+                                 displayName="ACP Runners"
+                                 parentId="tools"
+                                 instance="com.example.ideaai.acp.settings.AcpSettingsConfigurable"/>
+
+        <projectService serviceImplementation="com.example.ideaai.acp.session.AcpChatSessionService"/>
+    </extensions>
+</idea-plugin>
