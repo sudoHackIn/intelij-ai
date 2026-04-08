@@ -1,5 +1,6 @@
 package com.example.ideaai.acp.ui
 
+import com.example.ideaai.acp.model.ChatMessage
 import com.example.ideaai.acp.model.ChatRole
 import com.example.ideaai.acp.session.AcpChatSessionService
 import com.example.ideaai.acp.settings.AcpSettingsState
@@ -34,7 +35,6 @@ import java.io.File
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
-import java.util.Base64
 import javax.swing.BorderFactory
 import javax.swing.Box
 import javax.swing.BoxLayout
@@ -273,8 +273,8 @@ class AcpChatPanel(
             val block = when (message.role) {
                 ChatRole.USER -> createUserBlock(message.text)
                 ChatRole.ASSISTANT -> createAssistantBlock(message.text, message.timestampMs)
-                ChatRole.TOOL -> createToolBlock(message.text)
-                ChatRole.DEBUG -> createDebugBlock(message.text)
+                ChatRole.TOOL -> createToolBlock(message)
+                ChatRole.DEBUG -> createDebugBlock(message)
                 ChatRole.SYSTEM -> createSystemBlock(message.text)
             }
             messagesContainer.add(block)
@@ -365,14 +365,21 @@ class AcpChatPanel(
     //  TOOL BLOCK — compact card with icon + status
     // ══════════════════════════════════════════════════════════════════
 
-    private fun createToolBlock(text: String): JPanel {
-        val toolBlocks = parseToolBlocks(text)
-        val parsed = parseWriteDiffMarkers(text)
-        val debugBlocks = parseDebugBlocks(text)
+    private fun createToolBlock(message: ChatMessage): JPanel {
+        val toolBlocks = message.toolBlock?.let { listOf(ToolBlock(it.title, it.details)) } ?: emptyList()
+        val parsed = ParsedMarkers(
+            cleanedText = message.text,
+            markers = message.writeDiffs.map { WriteDiffMarker(actionId = it.actionId, path = it.path) },
+        )
 
         val container = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             isOpaque = false
+        }
+
+        message.interactionRequest?.let { interaction ->
+            container.add(createInteractionCard(interaction))
+            container.add(Box.createVerticalStrut(6))
         }
 
         // Collect diff markers by path for Write blocks
@@ -400,11 +407,6 @@ class AcpChatPanel(
                 container.add(createToolCard(block))
                 container.add(Box.createVerticalStrut(6))
             }
-        }
-
-        debugBlocks.forEach { block ->
-            container.add(createDebugCard(block))
-            container.add(Box.createVerticalStrut(6))
         }
 
         // Remaining diff markers not attached to a Write block
@@ -861,8 +863,8 @@ class AcpChatPanel(
     //  DEBUG BLOCK (top-level ChatRole.DEBUG)
     // ══════════════════════════════════════════════════════════════════
 
-    private fun createDebugBlock(text: String): JPanel {
-        val debugBlocks = parseDebugBlocks(text)
+    private fun createDebugBlock(message: ChatMessage): JPanel {
+        val debugBlocks = message.debugBlock?.let { listOf(ToolBlock(it.title, it.details)) } ?: emptyList()
         val container = JPanel().apply {
             layout = BoxLayout(this, BoxLayout.Y_AXIS)
             isOpaque = false
@@ -871,7 +873,7 @@ class AcpChatPanel(
             container.add(createDebugCard(block))
             container.add(Box.createVerticalStrut(4))
         }
-        val cleaned = stripAllMarkers(text)
+        val cleaned = stripAllMarkers(message.text)
         if (cleaned.isNotBlank()) {
             container.add(createTextLabel(cleaned))
         }
@@ -879,6 +881,56 @@ class AcpChatPanel(
             isOpaque = false
             maximumSize = Dimension(Int.MAX_VALUE, Int.MAX_VALUE)
             add(container, BorderLayout.CENTER)
+        }
+    }
+
+    private fun createInteractionCard(request: com.example.ideaai.acp.model.InteractionRequestPayload): JPanel {
+        val titleLabel = JLabel(request.title).apply {
+            icon = AllIcons.General.Warning
+            font = baseFont.deriveFont(Font.BOLD, 12f)
+            foreground = textPrimary
+        }
+
+        val messageArea = JTextArea(request.message).apply {
+            isEditable = false
+            lineWrap = true
+            wrapStyleWord = true
+            font = baseFont.deriveFont(Font.PLAIN, 12f)
+            foreground = textSecondary
+            background = toolCardBg
+            border = EmptyBorder(JBUI.insets(4, 0, 4, 0))
+        }
+
+        val optionsPanel = JPanel(FlowLayout(FlowLayout.LEFT, 6, 0)).apply {
+            isOpaque = false
+        }
+        request.options.forEach { option ->
+            val selected = request.selectedOptionId == option.id
+            val button = JButton(option.label).apply {
+                isEnabled = request.selectedOptionId == null
+                font = baseFont.deriveFont(Font.PLAIN, 11f)
+                background = if (selected) accentGreen else chipBg
+                foreground = if (selected) Color.WHITE else textPrimary
+                isFocusPainted = false
+                border = EmptyBorder(JBUI.insets(4, 8, 4, 8))
+                addActionListener {
+                    session.respondUserInput(request.requestId, option.id)
+                    render()
+                }
+            }
+            optionsPanel.add(button)
+        }
+
+        return RoundedPanel(toolCardBg, 10).apply {
+            layout = BoxLayout(this, BoxLayout.Y_AXIS)
+            border = BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(borderColor, 1, true),
+                EmptyBorder(JBUI.insets(8, 10, 8, 10)),
+            )
+            add(titleLabel)
+            add(messageArea)
+            add(optionsPanel)
+            maximumSize = Dimension(Int.MAX_VALUE, Int.MAX_VALUE)
         }
     }
 
@@ -1045,59 +1097,7 @@ class AcpChatPanel(
     // ══════════════════════════════════════════════════════════════════
 
     private fun stripAllMarkers(text: String): String {
-        var result = text
-        result = Regex("\\[\\[ACP_TOOL_BLOCK\\|[^\\]]+]]").replace(result, "")
-        result = Regex("\\[\\[ACP_WRITE_DIFF\\|[^\\]]+]]").replace(result, "")
-        result = Regex("\\[\\[ACP_DEBUG_BLOCK\\|[^\\]]+]]").replace(result, "")
-        return result.trim()
-    }
-
-    private fun parseToolBlocks(text: String): List<ToolBlock> {
-        val patternWithId = Regex("\\[\\[ACP_TOOL_BLOCK\\|([^|]+)\\|([^|]+)\\|([^\\]]+)]]")
-        val patternLegacy = Regex("\\[\\[ACP_TOOL_BLOCK\\|([^|]+)\\|([^\\]]+)]]")
-
-        val withId = patternWithId.findAll(text).mapNotNull { match ->
-            runCatching {
-                val title = String(Base64.getDecoder().decode(match.groupValues[2]), Charsets.UTF_8)
-                val details = String(Base64.getDecoder().decode(match.groupValues[3]), Charsets.UTF_8)
-                ToolBlock(title = title, details = details)
-            }.getOrNull()
-        }.toList()
-        if (withId.isNotEmpty()) return withId
-
-        return patternLegacy.findAll(text).mapNotNull { match ->
-            runCatching {
-                val title = String(Base64.getDecoder().decode(match.groupValues[1]), Charsets.UTF_8)
-                val details = String(Base64.getDecoder().decode(match.groupValues[2]), Charsets.UTF_8)
-                ToolBlock(title = title, details = details)
-            }.getOrNull()
-        }.toList()
-    }
-
-    private fun parseWriteDiffMarkers(text: String): ParsedMarkers {
-        val patternWithToolCall = Regex("\\[\\[ACP_WRITE_DIFF\\|([^|]+)\\|([^|]+)\\|([^\\]]+)]]")
-        val patternLegacy = Regex("\\[\\[ACP_WRITE_DIFF\\|([^|]+)\\|([^\\]]+)]]")
-        val markers = mutableListOf<WriteDiffMarker>()
-        var cleaned = patternWithToolCall.replace(text) { match ->
-            markers += WriteDiffMarker(actionId = match.groupValues[2], path = match.groupValues[3])
-            ""
-        }
-        cleaned = patternLegacy.replace(cleaned) { match ->
-            markers += WriteDiffMarker(actionId = match.groupValues[1], path = match.groupValues[2])
-            ""
-        }.trim()
-        return ParsedMarkers(cleanedText = cleaned, markers = markers)
-    }
-
-    private fun parseDebugBlocks(text: String): List<ToolBlock> {
-        val pattern = Regex("\\[\\[ACP_DEBUG_BLOCK\\|([^|]+)\\|([^\\]]+)]]")
-        return pattern.findAll(text).mapNotNull { match ->
-            runCatching {
-                val title = String(Base64.getDecoder().decode(match.groupValues[1]), Charsets.UTF_8)
-                val details = String(Base64.getDecoder().decode(match.groupValues[2]), Charsets.UTF_8)
-                ToolBlock(title = title, details = details)
-            }.getOrNull()
-        }.toList()
+        return text.trim()
     }
 
     private fun extractStatusFromDetails(details: String): String {
