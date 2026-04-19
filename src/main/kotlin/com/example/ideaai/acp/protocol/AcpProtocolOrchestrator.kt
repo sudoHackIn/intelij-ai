@@ -7,6 +7,7 @@ import com.example.ideaai.acp.model.InteractionRequestPayload
 import com.example.ideaai.acp.model.ToolBlockPayload
 import com.example.ideaai.acp.model.ToolCallPhase
 import com.example.ideaai.acp.model.WriteDiffPayload
+import java.io.File
 
 internal class AcpProtocolOrchestrator {
     private data class ToolState(
@@ -61,12 +62,13 @@ internal class AcpProtocolOrchestrator {
             phase = InteractionPhase.RESOLVED,
             selectedOptionId = selectedOptionId,
         )
-        trace("interaction[$requestId] -> resolved:$selectedOptionId")
+        trace("STATE interaction[$requestId] -> RESOLVED:$selectedOptionId")
+        trace("UI interaction message updated for request[$requestId]")
         return true
     }
 
     fun applyEvent(messages: MutableList<ChatMessage>, event: AcpStreamEvent) {
-        trace("in  ${summarizeEvent(event)}")
+        trace("RAW ${summarizeEvent(event)}")
         when (event) {
             is AcpStreamEvent.TextDelta -> appendAssistantChunk(messages, event.text)
             is AcpStreamEvent.DebugBlockEvent -> {
@@ -75,18 +77,20 @@ internal class AcpProtocolOrchestrator {
                     text = event.payload.details,
                     debugBlock = event.payload,
                 )
+                trace("UI debug block appended: ${event.payload.title}")
             }
             is AcpStreamEvent.ToolBlockEvent -> applyToolBlock(messages, event.payload)
             is AcpStreamEvent.WriteDiffEvent -> applyWriteDiff(messages, event.payload)
             is AcpStreamEvent.InteractionRequestEvent -> applyInteractionRequest(messages, event.payload)
         }
-        trace("out messages=${messages.size}")
+        trace("UI timeline size=${messages.size}")
     }
 
     private fun applyToolBlock(messages: MutableList<ChatMessage>, payload: ToolBlockPayload) {
         val toolCallId = payload.toolCallId
         if (toolCallId.isNullOrBlank()) {
             messages += ChatMessage(role = ChatRole.TOOL, text = payload.details, toolBlock = payload)
+            trace("UI tool block appended without toolCallId: ${payload.title}")
             return
         }
 
@@ -97,31 +101,80 @@ internal class AcpProtocolOrchestrator {
                 val currentPhase = existingState.phase
                 val nextPhase = if (payload.phase == ToolCallPhase.UNKNOWN) currentPhase else payload.phase
                 if (!canTransition(currentPhase, nextPhase)) {
-                    trace("drop tool[$toolCallId] ${currentPhase.name} -> ${nextPhase.name}")
+                    trace("STATE drop tool[$toolCallId] ${currentPhase.name} -> ${nextPhase.name}")
                     return
                 }
+                val mergedStartedAt = current.toolBlock.startedAtMs.coerceAtLeast(1L)
+                val mergedUpdatedAt = maxOf(payload.updatedAtMs, current.toolBlock.updatedAtMs)
+                val mergedUpdateCount = maxOf(payload.updateCount, current.toolBlock.updateCount + 1)
                 messages[existingState.messageIndex] = current.copy(
                     text = payload.details,
-                    toolBlock = payload.copy(phase = nextPhase),
+                    toolBlock = payload.copy(
+                        phase = nextPhase,
+                        startedAtMs = mergedStartedAt,
+                        updatedAtMs = mergedUpdatedAt,
+                        updateCount = mergedUpdateCount,
+                    ),
                     timestampMs = System.currentTimeMillis(),
                 )
                 toolStateById[toolCallId] = existingState.copy(phase = nextPhase)
                 attachPendingWriteDiff(messages, toolCallId, existingState.messageIndex)
+                trace("STATE tool[$toolCallId] ${currentPhase.name} -> ${nextPhase.name} (update #$mergedUpdateCount)")
+                trace("UI tool block updated: ${payload.title}")
                 return
             }
         }
 
-        messages += ChatMessage(role = ChatRole.TOOL, text = payload.details, toolBlock = payload)
+        val effectivePhase = if (payload.phase == ToolCallPhase.UNKNOWN) ToolCallPhase.STARTED else payload.phase
+        messages += ChatMessage(
+            role = ChatRole.TOOL,
+            text = payload.details,
+            toolBlock = payload.copy(phase = effectivePhase),
+        )
         val phase = if (payload.phase == ToolCallPhase.UNKNOWN) ToolCallPhase.STARTED else payload.phase
         val newIndex = messages.lastIndex
         toolStateById[toolCallId] = ToolState(messageIndex = newIndex, phase = phase)
         attachPendingWriteDiff(messages, toolCallId, newIndex)
+        trace("STATE tool[$toolCallId] CREATED -> ${phase.name}")
+        trace("UI tool block appended: ${payload.title}")
     }
 
     private fun applyWriteDiff(messages: MutableList<ChatMessage>, diff: WriteDiffPayload) {
+        val interactionRequestId = diff.interactionRequestId
+        if (!interactionRequestId.isNullOrBlank()) {
+            val interactionState = interactionStateByRequestId[interactionRequestId]
+            val interactionIndex = interactionState?.messageIndex
+            if (interactionIndex != null) {
+                val current = messages.getOrNull(interactionIndex)
+                if (current != null && current.writeDiffs.none { it.actionId == diff.actionId }) {
+                    val merged = if (!diff.preview) {
+                        val withoutPreviewForPath = current.writeDiffs.filterNot { it.preview && it.path == diff.path }
+                        withoutPreviewForPath + diff
+                    } else {
+                        current.writeDiffs + diff
+                    }
+                    messages[interactionIndex] = current.copy(
+                        writeDiffs = merged,
+                        timestampMs = System.currentTimeMillis(),
+                    )
+                    trace("UI writeDiff attached to interaction[$interactionRequestId]: ${diff.path}")
+                    return
+                }
+            }
+        }
+
+        if (attachWriteDiffToExistingInteraction(messages, diff)) {
+            return
+        }
+
         val toolCallId = diff.toolCallId
         if (!toolCallId.isNullOrBlank()) {
-            val index = toolStateById[toolCallId]?.messageIndex
+            val state = toolStateById[toolCallId]
+            if (state != null && isTerminal(state.phase)) {
+                trace("STATE drop writeDiff for terminal tool[$toolCallId] phase=${state.phase}")
+                return
+            }
+            val index = state?.messageIndex
             if (index != null) {
                 val current = messages.getOrNull(index)
                 if (current != null && current.writeDiffs.none { it.actionId == diff.actionId }) {
@@ -129,11 +182,13 @@ internal class AcpProtocolOrchestrator {
                         writeDiffs = current.writeDiffs + diff,
                         timestampMs = System.currentTimeMillis(),
                     )
+                    trace("UI writeDiff attached to tool[$toolCallId]: ${diff.path}")
                 }
             } else {
                 val bucket = pendingWriteDiffByToolCallId.getOrPut(toolCallId) { mutableListOf() }
                 if (bucket.none { it.actionId == diff.actionId }) {
                     bucket += diff
+                    trace("STATE writeDiff queued for tool[$toolCallId]: ${diff.path}")
                 }
             }
             return
@@ -147,10 +202,42 @@ internal class AcpProtocolOrchestrator {
                     writeDiffs = current.writeDiffs + diff,
                     timestampMs = System.currentTimeMillis(),
                 )
+                trace("UI writeDiff attached to last tool block: ${diff.path}")
             }
         } else {
             messages += ChatMessage(role = ChatRole.TOOL, text = "", writeDiffs = listOf(diff))
+            trace("UI writeDiff appended as standalone block: ${diff.path}")
         }
+    }
+
+    private fun attachWriteDiffToExistingInteraction(messages: MutableList<ChatMessage>, diff: WriteDiffPayload): Boolean {
+        val normalizedDiffPath = normalizePath(diff.path)
+        val diffFileName = File(diff.path).name.ifBlank { diff.path }
+        val targetIndex = messages.indexOfLast { msg ->
+            val req = msg.interactionRequest ?: return@indexOfLast false
+            val hasPreviewMatch = msg.writeDiffs.any { existing ->
+                samePath(existing.path, diff.path)
+            }
+            if (hasPreviewMatch) return@indexOfLast true
+            val msgPath = extractPathLikeToken(req.message)
+            if (!msgPath.isNullOrBlank() && samePath(msgPath, diff.path)) return@indexOfLast true
+            req.message.contains(diffFileName)
+        }
+        if (targetIndex < 0) return false
+        val current = messages[targetIndex]
+        if (current.writeDiffs.any { it.actionId == diff.actionId }) return true
+        val merged = if (!diff.preview) {
+            val withoutPreviewForPath = current.writeDiffs.filterNot { it.preview && samePath(it.path, diff.path) }
+            withoutPreviewForPath + diff
+        } else {
+            current.writeDiffs + diff
+        }
+        messages[targetIndex] = current.copy(
+            writeDiffs = merged,
+            timestampMs = System.currentTimeMillis(),
+        )
+        trace("UI writeDiff attached to matching interaction by path[$normalizedDiffPath]: ${diff.path}")
+        return true
     }
 
     private fun applyInteractionRequest(messages: MutableList<ChatMessage>, payload: InteractionRequestPayload) {
@@ -165,6 +252,8 @@ internal class AcpProtocolOrchestrator {
                     timestampMs = System.currentTimeMillis(),
                 )
                 interactionStateByRequestId[payload.requestId] = existing.copy(phase = InteractionPhase.PENDING)
+                trace("STATE interaction[${payload.requestId}] refreshed -> PENDING")
+                trace("UI interaction block updated: ${payload.title}")
                 return
             }
         }
@@ -178,6 +267,8 @@ internal class AcpProtocolOrchestrator {
             messageIndex = messages.lastIndex,
             phase = InteractionPhase.PENDING,
         )
+        trace("STATE interaction[${payload.requestId}] CREATED -> PENDING")
+        trace("UI interaction block appended: ${payload.title}")
     }
 
     private fun appendAssistantChunk(messages: MutableList<ChatMessage>, chunk: String) {
@@ -185,8 +276,10 @@ internal class AcpProtocolOrchestrator {
         val last = messages.lastOrNull()
         if (last?.role == ChatRole.ASSISTANT) {
             messages[messages.lastIndex] = last.copy(text = last.text + chunk)
+            trace("UI assistant chunk merged len=${chunk.length}")
         } else {
             messages += ChatMessage(ChatRole.ASSISTANT, chunk)
+            trace("UI assistant block appended len=${chunk.length}")
         }
     }
 
@@ -195,6 +288,7 @@ internal class AcpProtocolOrchestrator {
         val current = messages.getOrNull(messageIndex) ?: return
         val combined = (current.writeDiffs + pending).distinctBy { it.actionId }
         messages[messageIndex] = current.copy(writeDiffs = combined, timestampMs = System.currentTimeMillis())
+        trace("STATE attached ${pending.size} queued writeDiff item(s) to tool[$toolCallId]")
     }
 
     private fun canTransition(from: ToolCallPhase, to: ToolCallPhase): Boolean {
@@ -212,6 +306,10 @@ internal class AcpProtocolOrchestrator {
         return (rank[to] ?: 0) >= (rank[from] ?: 0)
     }
 
+    private fun isTerminal(phase: ToolCallPhase): Boolean {
+        return phase == ToolCallPhase.COMPLETED || phase == ToolCallPhase.FAILED || phase == ToolCallPhase.CANCELLED
+    }
+
     private fun trace(line: String) {
         pipelineTrace.addLast("[${System.currentTimeMillis()}] $line")
         while (pipelineTrace.size > 300) pipelineTrace.removeFirst()
@@ -227,5 +325,22 @@ internal class AcpProtocolOrchestrator {
                 "interaction(requestId=${event.payload.requestId}, options=${event.payload.options.size})"
         }
     }
-}
 
+    private fun extractPathLikeToken(text: String): String? {
+        val pathRegex = Regex("""([A-Za-z0-9._/\-\\]+(?:\.[A-Za-z0-9._-]+))""")
+        return pathRegex.findAll(text).map { it.value }.firstOrNull()
+    }
+
+    private fun samePath(left: String, right: String): Boolean {
+        val l = normalizePath(left)
+        val r = normalizePath(right)
+        if (l == r) return true
+        val ln = File(l).name
+        val rn = File(r).name
+        return ln.isNotBlank() && ln == rn
+    }
+
+    private fun normalizePath(path: String): String {
+        return path.trim().replace('\\', '/')
+    }
+}

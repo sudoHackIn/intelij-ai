@@ -14,6 +14,10 @@
                     factoryClass="com.example.ideaai.acp.ui.AcpChatToolWindowFactory"
                     anchor="right"
                     canCloseContents="false"/>
+        <toolWindow id="ACP Logs"
+                    factoryClass="com.example.ideaai.acp.ui.AcpLogsToolWindowFactory"
+                    anchor="right"
+                    canCloseContents="false"/>
 
         <applicationConfigurable id="com.example.ideaai.acp.settings"
                                  displayName="ACP Runners"
@@ -21,6 +25,5 @@
                                  instance="com.example.ideaai.acp.settings.AcpSettingsConfigurable"/>
 
         <projectService serviceImplementation="com.example.ideaai.acp.session.AcpChatSessionService"/>
-        <projectService serviceImplementation="com.example.ideaai.acp.ui.ConsentManager"/>
     </extensions>
 </idea-plugin>

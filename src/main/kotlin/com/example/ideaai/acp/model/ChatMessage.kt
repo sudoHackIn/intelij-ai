@@ -13,6 +13,11 @@ data class ToolBlockPayload(
     val details: String,
     val toolCallId: String? = null,
     val phase: ToolCallPhase = ToolCallPhase.UNKNOWN,
+    val kind: ToolKind = ToolKind.OTHER,
+    val rawStatus: String? = null,
+    val startedAtMs: Long = System.currentTimeMillis(),
+    val updatedAtMs: Long = System.currentTimeMillis(),
+    val updateCount: Int = 0,
 )
 
 data class DebugBlockPayload(
@@ -24,6 +29,9 @@ data class WriteDiffPayload(
     val actionId: String,
     val path: String,
     val toolCallId: String? = null,
+    val addedLines: Int? = null,
+    val interactionRequestId: String? = null,
+    val preview: Boolean = false,
 )
 
 data class InteractionOptionPayload(
@@ -46,6 +54,18 @@ enum class ToolCallPhase {
     FAILED,
     CANCELLED,
     UNKNOWN,
+}
+
+enum class ToolKind {
+    READ,
+    EDIT,
+    DELETE,
+    MOVE,
+    SEARCH,
+    EXECUTE,
+    THINK,
+    FETCH,
+    OTHER,
 }
 
 data class ChatMessage(

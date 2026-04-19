@@ -28,6 +28,7 @@ import com.intellij.openapi.project.Project
 import kotlinx.serialization.json.JsonElement
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.io.path.createDirectories
@@ -41,6 +42,8 @@ internal class IdeAcpClientSessionOperations(
 ) : ClientSessionOperations, FileSystemOperations {
     private val log = Logger.getInstance(IdeAcpClientSessionOperations::class.java)
     private val terminals = ConcurrentHashMap<String, ManagedTerminal>()
+    private val pendingWriteRequestIdByKey = ConcurrentHashMap<String, String>()
+    private val pendingPreviewByRequestId = ConcurrentHashMap<String, PermissionWritePreview>()
 
     override suspend fun requestPermissions(
         toolCall: SessionUpdate.ToolCallUpdate,
@@ -50,6 +53,16 @@ internal class IdeAcpClientSessionOperations(
         if (permissions.isEmpty()) {
             return RequestPermissionResponse(RequestPermissionOutcome.Cancelled, _meta)
         }
+        val operationKeys = if (isLikelyFileMutation(toolCall)) {
+            deriveOperationKeys(
+                path = toolCall.locations?.firstOrNull()?.path,
+                rawTitle = toolCall.title,
+            )
+        } else {
+            emptySet()
+        }
+        val permissionPreview = if (debugToolEvents) null else parsePermissionWritePreview(toolCall)
+        var interactionRequestId: String? = null
         emitToolBlock(
             title = "Permission request",
             details = buildString {
@@ -84,8 +97,22 @@ internal class IdeAcpClientSessionOperations(
                     },
                 )
             },
+            onRequestCreated = { requestId ->
+                interactionRequestId = requestId
+                if (permissionPreview != null) {
+                    pendingPreviewByRequestId[requestId] = permissionPreview
+                }
+            },
+            onRequestDispatched = { requestId ->
+                if (!debugToolEvents) {
+                    emitPermissionWritePreview(requestId)
+                }
+            },
         )
         val selectedOption = permissions.firstOrNull { it.optionId.toString() == selectedOptionId }
+        if (!debugToolEvents && selectedOption != null && isAllowOption(selectedOption.kind) && interactionRequestId != null) {
+            operationKeys.forEach { pendingWriteRequestIdByKey[it] = interactionRequestId.orEmpty() }
+        }
         emitDebug(
             title = "DEBUG PERMISSION DECISION",
             details = selectedOption?.let { "selected: ${it.kind}:${it.name}" } ?: "selected: cancelled",
@@ -113,23 +140,6 @@ internal class IdeAcpClientSessionOperations(
             title = "Read $fileName",
             details = "path: $path\nline: ${line ?: "start"}\nlimit: ${limit ?: "all"}",
         )
-        val allowRead = askAllowDenyViaFlow(
-            title = "ACP File Read",
-            message = buildString {
-                append("Agent wants to read file:\n")
-                append(path)
-                if (line != null || limit != null) {
-                    append("\n\nRange:")
-                    append(" line=")
-                    append(line ?: "start")
-                    append(", limit=")
-                    append(limit ?: "all")
-                }
-            },
-        )
-        if (!allowRead) {
-            error("Operation denied by user: fs/read_text_file")
-        }
 
         val file = resolvePath(path)
         val fullText = file.readText(StandardCharsets.UTF_8)
@@ -155,6 +165,7 @@ internal class IdeAcpClientSessionOperations(
         val before = if (targetFile.exists()) targetFile.readText(StandardCharsets.UTF_8) else ""
         val after = content
         val fileName = File(path).name.ifBlank { path }
+        val linkedInteractionRequestId = if (debugToolEvents) null else consumeLinkedWriteRequestId(path)
 
         val actionId = toolActionService.registerWriteDiff(path = path, before = before, after = after)
         emitToolBlock(
@@ -165,19 +176,16 @@ internal class IdeAcpClientSessionOperations(
                 append(buildAddedPreview(before, after))
             },
         )
-        onToolUiEvent(AcpStreamEvent.WriteDiffEvent(WriteDiffPayload(actionId = actionId, path = path)))
-
-        val allowWrite = askAllowDenyViaFlow(
-            title = "ACP File Write",
-            message = buildString {
-                append("Agent wants to write file:\n")
-                append(path)
-                append("\n\nApply these changes?")
-            },
+        onToolUiEvent(
+            AcpStreamEvent.WriteDiffEvent(
+                WriteDiffPayload(
+                    actionId = actionId,
+                    path = path,
+                    addedLines = countAddedLines(before, after),
+                    interactionRequestId = linkedInteractionRequestId,
+                ),
+            ),
         )
-        if (!allowWrite) {
-            error("Operation denied by user: fs/write_text_file")
-        }
 
         targetFile.toPath().parent?.createDirectories()
         targetFile.writeText(after, StandardCharsets.UTF_8)
@@ -200,22 +208,6 @@ internal class IdeAcpClientSessionOperations(
                 if (env.isNotEmpty()) append("env count: ${env.size}\n")
             },
         )
-        val allowCreate = askAllowDenyViaFlow(
-            title = "ACP Terminal Create",
-            message = buildString {
-                append("Agent wants to start a terminal command:\n")
-                append((listOf(command) + args).joinToString(" "))
-                append("\n\ncwd: ")
-                append(cwd ?: (project.basePath ?: System.getProperty("user.dir")))
-                if (env.isNotEmpty()) {
-                    append("\n\nenv: ")
-                    append(env.joinToString { "${it.name}=***" })
-                }
-            },
-        )
-        if (!allowCreate) {
-            error("Operation denied by user: terminal/create")
-        }
 
         val processBuilder = ProcessBuilder(listOf(command) + args)
         processBuilder.redirectErrorStream(true)
@@ -237,13 +229,6 @@ internal class IdeAcpClientSessionOperations(
         _meta: JsonElement?,
     ): TerminalOutputResponse {
         emitToolBlock(title = "terminal/output", details = "terminalId: $terminalId")
-        val allowOutput = askAllowDenyViaFlow(
-            title = "ACP Terminal Output",
-            message = "Agent wants to read output from terminal:\n$terminalId",
-        )
-        if (!allowOutput) {
-            error("Operation denied by user: terminal/output")
-        }
 
         val terminal = terminals[terminalId] ?: error("Unknown terminal: $terminalId")
         val (output, truncated) = terminal.consumeOutput()
@@ -260,13 +245,6 @@ internal class IdeAcpClientSessionOperations(
         _meta: JsonElement?,
     ): WaitForTerminalExitResponse {
         emitToolBlock(title = "terminal/wait_for_exit", details = "terminalId: $terminalId")
-        val allowWait = askAllowDenyViaFlow(
-            title = "ACP Terminal Wait",
-            message = "Agent wants to wait for terminal completion:\n$terminalId",
-        )
-        if (!allowWait) {
-            error("Operation denied by user: terminal/wait_for_exit")
-        }
 
         val terminal = terminals[terminalId] ?: error("Unknown terminal: $terminalId")
         val code = terminal.process.waitFor()
@@ -278,13 +256,6 @@ internal class IdeAcpClientSessionOperations(
         _meta: JsonElement?,
     ): KillTerminalCommandResponse {
         emitToolBlock(title = "terminal/kill", details = "terminalId: $terminalId")
-        val allowKill = askAllowDenyViaFlow(
-            title = "ACP Terminal Kill",
-            message = "Agent wants to kill terminal process:\n$terminalId",
-        )
-        if (!allowKill) {
-            error("Operation denied by user: terminal/kill")
-        }
 
         val terminal = terminals[terminalId] ?: error("Unknown terminal: $terminalId")
         terminal.process.destroyForcibly()
@@ -296,13 +267,6 @@ internal class IdeAcpClientSessionOperations(
         _meta: JsonElement?,
     ): ReleaseTerminalResponse {
         emitToolBlock(title = "terminal/release", details = "terminalId: $terminalId")
-        val allowRelease = askAllowDenyViaFlow(
-            title = "ACP Terminal Release",
-            message = "Agent wants to release terminal handle:\n$terminalId",
-        )
-        if (!allowRelease) {
-            error("Operation denied by user: terminal/release")
-        }
 
         val terminal = terminals.remove(terminalId)
         terminal?.process?.destroy()
@@ -319,12 +283,15 @@ internal class IdeAcpClientSessionOperations(
         title: String,
         message: String,
         options: List<InteractionOptionPayload>,
+        onRequestCreated: (String) -> Unit = {},
+        onRequestDispatched: (String) -> Unit = {},
     ): String? {
         emitDebug(
             title = "DEBUG INTERACTION REQUEST",
             details = "title: $title\noptions: ${options.size}",
         )
         val requestId = "consent-${UUID.randomUUID()}"
+        onRequestCreated(requestId)
         val deferred = interactionBridge.register(requestId)
         onToolUiEvent(
             AcpStreamEvent.InteractionRequestEvent(
@@ -336,7 +303,82 @@ internal class IdeAcpClientSessionOperations(
                 ),
             ),
         )
+        onRequestDispatched(requestId)
         return runCatching { deferred.await() }.getOrNull()
+    }
+
+    private fun emitPermissionWritePreview(requestId: String) {
+        val preview = pendingPreviewByRequestId.remove(requestId) ?: return
+        val actionId = toolActionService.registerWriteDiff(
+            path = preview.path,
+            before = preview.before,
+            after = preview.after,
+        )
+        onToolUiEvent(
+            AcpStreamEvent.WriteDiffEvent(
+                WriteDiffPayload(
+                    actionId = actionId,
+                    path = preview.path,
+                    addedLines = countAddedLines(preview.before, preview.after),
+                    interactionRequestId = requestId,
+                    preview = true,
+                ),
+            ),
+        )
+    }
+
+    private fun isLikelyFileMutation(toolCall: SessionUpdate.ToolCallUpdate): Boolean {
+        val haystack = buildString {
+            append(toolCall.title.orEmpty()).append(' ')
+            append(toolCall.rawInput?.toString().orEmpty()).append(' ')
+            append(toolCall.rawOutput?.toString().orEmpty())
+        }.lowercase(Locale.ROOT)
+        return "write" in haystack ||
+            "edit" in haystack ||
+            "diff" in haystack ||
+            "=>" in haystack ||
+            "fs/write_text_file" in haystack
+    }
+
+    private fun isAllowOption(kind: PermissionOptionKind): Boolean {
+        return kind == PermissionOptionKind.ALLOW_ONCE || kind == PermissionOptionKind.ALLOW_ALWAYS
+    }
+
+    private fun deriveOperationKeys(path: String?, rawTitle: String?): Set<String> {
+        val keys = linkedSetOf<String>()
+        path?.trim()?.takeIf { it.isNotBlank() }?.let { normalized ->
+            keys += normalizePathKey(normalized)
+            keys += normalizePathKey(File(normalized).name)
+        }
+
+        val title = rawTitle?.trim().orEmpty()
+        if (title.isNotBlank()) {
+            Regex("""([A-Za-z0-9._/\-\\]+)""").findAll(title).forEach { match ->
+                val token = match.value.trim().trim('"')
+                if (token.contains('.')) {
+                    keys += normalizePathKey(token)
+                    keys += normalizePathKey(File(token).name)
+                }
+            }
+            val beforeColon = title.substringBefore(':', "").trim().trim('"')
+            if (beforeColon.isNotBlank()) {
+                keys += normalizePathKey(beforeColon)
+                keys += normalizePathKey(File(beforeColon).name)
+            }
+        }
+        return keys.filter { it.isNotBlank() }.toSet()
+    }
+
+    private fun consumeLinkedWriteRequestId(path: String): String? {
+        val fullPath = normalizePathKey(path)
+        val fileName = normalizePathKey(File(path).name.ifBlank { path })
+        return pendingWriteRequestIdByKey.remove(fullPath)
+            ?: pendingWriteRequestIdByKey.remove(fileName)
+            ?: pendingWriteRequestIdByKey.entries.firstOrNull { (key, _) ->
+                key.endsWith("/$fileName") || key == fileName
+            }?.let { entry ->
+                pendingWriteRequestIdByKey.remove(entry.key)
+            }
     }
 
     private fun formatPermissionMessage(toolCall: SessionUpdate.ToolCallUpdate): String {
@@ -362,6 +404,39 @@ internal class IdeAcpClientSessionOperations(
                 append(rawTitle)
                 append("\n\nChoose how to proceed:")
             }
+        }
+    }
+
+    private fun parsePermissionWritePreview(toolCall: SessionUpdate.ToolCallUpdate): PermissionWritePreview? {
+        val path = toolCall.locations?.firstOrNull()?.path
+            ?: parsePathFromTitle(toolCall.title)
+            ?: return null
+
+        val source = toolCall.title.orEmpty()
+        val arrowIndex = source.indexOf("=>")
+        if (arrowIndex <= 0 || arrowIndex >= source.length - 2) return null
+
+        val left = source.substring(0, arrowIndex).substringAfter(':', "").trim().trim('"')
+        val right = source.substring(arrowIndex + 2).trim().trim('"')
+        if (left.isBlank() || right.isBlank()) return null
+        if (left == right) return null
+
+        return PermissionWritePreview(
+            path = path,
+            before = left + "\n",
+            after = right + "\n",
+        )
+    }
+
+    private fun parsePathFromTitle(rawTitle: String?): String? {
+        val title = rawTitle?.trim().orEmpty()
+        if (title.isBlank()) return null
+        val beforeColon = title.substringBefore(':', "").trim().trim('"')
+        if (beforeColon.isBlank()) return null
+        return if (beforeColon.contains('.') || beforeColon.contains('/') || beforeColon.contains('\\')) {
+            beforeColon
+        } else {
+            null
         }
     }
 
@@ -421,6 +496,11 @@ internal class IdeAcpClientSessionOperations(
         }
     }
 
+    private fun countAddedLines(before: String, after: String): Int {
+        val beforeSet = before.lines().toSet()
+        return after.lines().count { it !in beforeSet && it.isNotBlank() }
+    }
+
     private class ManagedTerminal(
         val process: Process,
         private val outputByteLimit: Long?,
@@ -469,4 +549,14 @@ internal class IdeAcpClientSessionOperations(
         val command: String,
         val description: String?,
     )
+
+    private data class PermissionWritePreview(
+        val path: String,
+        val before: String,
+        val after: String,
+    )
+
+    private fun normalizePathKey(value: String): String {
+        return value.trim().replace('\\', '/').lowercase(Locale.ROOT)
+    }
 }

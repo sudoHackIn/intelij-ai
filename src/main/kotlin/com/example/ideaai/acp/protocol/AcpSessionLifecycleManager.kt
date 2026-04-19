@@ -19,6 +19,7 @@ import com.intellij.openapi.project.Project
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.runBlocking
@@ -52,50 +53,46 @@ internal class AcpSessionLifecycleManager(
         prompt: String,
         onEvent: (AcpStreamEvent) -> Unit,
     ): Result<Unit> {
-        return runCatching {
-            log.info("ACP executePrompt started: profile='${profile.name}', promptLength=${prompt.length}")
-            debugToolEvents = profile.debugToolEvents
-            ensureConnected(profile)
-            ensureInitialized()
-            ensureSession(profile)
+        log.info("ACP executePrompt started: profile='${profile.name}', promptLength=${prompt.length}")
+        val attempts = 2
+        var lastError: Throwable? = null
 
-            val activeSession = session ?: error("ACP session is not initialized")
-            runBlocking {
-                withTimeout(profile.timeoutSeconds * 1000L) {
-                    currentDeltaConsumer = onEvent
-                    eventConverter.onPromptStart(
-                        debugToolEvents = profile.debugToolEvents,
-                        profileName = profile.name,
-                        promptLength = prompt.length,
-                        emit = onEvent,
-                    )
-                    activeSession.prompt(listOf(ContentBlock.Text(prompt.trim()))).collect { event ->
-                        eventConverter.onEnvelopeEvent(
-                            debugToolEvents = profile.debugToolEvents,
-                            eventKind = when (event) {
-                                is Event.SessionUpdateEvent -> "SessionUpdateEvent"
-                                is Event.PromptResponseEvent -> "PromptResponseEvent"
-                            },
-                            emit = onEvent,
-                        )
-                        when (event) {
-                            is Event.SessionUpdateEvent -> eventConverter.onSessionUpdate(
-                                update = event.update,
-                                debugToolEvents = profile.debugToolEvents,
-                                emit = onEvent,
-                            )
-                            is Event.PromptResponseEvent -> Unit
-                        }
-                    }
-                }
+        repeat(attempts) { idx ->
+            val attemptNo = idx + 1
+            val result = runCatching {
+                executePromptAttempt(profile, prompt, onEvent)
             }
-            log.info("ACP executePrompt completed successfully: profile='${profile.name}'")
-        }.onFailure {
-            log.warn("ACP executePrompt failed: ${it.message}", it)
-            resetConnection()
-        }.also {
-            currentDeltaConsumer = null
+            if (result.isSuccess) {
+                log.info("ACP executePrompt completed successfully: profile='${profile.name}', attempt=$attemptNo")
+                return Result.success(Unit)
+            }
+
+            val error = result.exceptionOrNull()
+            if (error != null) {
+                lastError = error
+                val recoverable = isRecoverableConnectionFailure(error)
+                val timeout = isTimeoutFailure(error)
+                log.warn(
+                    "ACP executePrompt failed: attempt=$attemptNo/$attempts recoverable=$recoverable timeout=$timeout, error=${error.message}",
+                    error,
+                )
+                resetConnection()
+                if (timeout) {
+                    return Result.failure(
+                        IllegalStateException(
+                            "ACP request timed out after ${profile.timeoutSeconds}s. Connection was reset.",
+                            error,
+                        ),
+                    )
+                }
+                if (!recoverable || attemptNo >= attempts) {
+                    return Result.failure(error)
+                }
+                log.info("ACP retrying prompt after recoverable transport failure")
+            }
         }
+
+        return Result.failure(lastError ?: IllegalStateException("ACP prompt failed with unknown error"))
     }
 
     fun close() {
@@ -146,6 +143,52 @@ internal class AcpSessionLifecycleManager(
         protocol = newProtocol
         client = Client(newProtocol)
         connectionKey = expectedKey
+    }
+
+    private fun executePromptAttempt(
+        profile: AcpRunnerProfile,
+        prompt: String,
+        onEvent: (AcpStreamEvent) -> Unit,
+    ) {
+        debugToolEvents = profile.debugToolEvents
+        ensureConnected(profile)
+        ensureInitialized()
+        ensureSession(profile)
+
+        val activeSession = session ?: error("ACP session is not initialized")
+        try {
+            runBlocking {
+                withTimeout(profile.timeoutSeconds * 1000L) {
+                    currentDeltaConsumer = onEvent
+                    eventConverter.onPromptStart(
+                        debugToolEvents = profile.debugToolEvents,
+                        profileName = profile.name,
+                        promptLength = prompt.length,
+                        emit = onEvent,
+                    )
+                    activeSession.prompt(listOf(ContentBlock.Text(prompt.trim()))).collect { event ->
+                        eventConverter.onEnvelopeEvent(
+                            debugToolEvents = profile.debugToolEvents,
+                            eventKind = when (event) {
+                                is Event.SessionUpdateEvent -> "SessionUpdateEvent"
+                                is Event.PromptResponseEvent -> "PromptResponseEvent"
+                            },
+                            emit = onEvent,
+                        )
+                        when (event) {
+                            is Event.SessionUpdateEvent -> eventConverter.onSessionUpdate(
+                                update = event.update,
+                                debugToolEvents = profile.debugToolEvents,
+                                emit = onEvent,
+                            )
+                            is Event.PromptResponseEvent -> Unit
+                        }
+                    }
+                }
+            }
+        } finally {
+            currentDeltaConsumer = null
+        }
     }
 
     private fun ensureInitialized() {
@@ -211,6 +254,38 @@ internal class AcpSessionLifecycleManager(
         session = null
         initialized = false
         connectionKey = null
+    }
+
+    private fun isTimeoutFailure(error: Throwable): Boolean {
+        var current: Throwable? = error
+        while (current != null) {
+            if (current is TimeoutCancellationException) return true
+            val msg = current.message?.lowercase().orEmpty()
+            if ("timeout" in msg || "timed out" in msg) return true
+            current = current.cause
+        }
+        return false
+    }
+
+    private fun isRecoverableConnectionFailure(error: Throwable): Boolean {
+        if (isTimeoutFailure(error)) return false
+        var current: Throwable? = error
+        while (current != null) {
+            val msg = current.message?.lowercase().orEmpty()
+            if (
+                "broken pipe" in msg ||
+                "connection reset" in msg ||
+                "connection closed" in msg ||
+                "stream closed" in msg ||
+                "eof" in msg ||
+                "closed channel" in msg ||
+                "transport" in msg
+            ) {
+                return true
+            }
+            current = current.cause
+        }
+        return false
     }
 
     private fun buildConnectionKey(profile: AcpRunnerProfile): String {

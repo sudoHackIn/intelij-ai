@@ -12,7 +12,9 @@ import com.intellij.openapi.components.Service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.project.Project
 import com.intellij.util.concurrency.AppExecutorUtil
+import kotlinx.coroutines.TimeoutCancellationException
 import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicLong
 
 @Service(Service.Level.PROJECT)
 class AcpChatSessionService(
@@ -22,12 +24,12 @@ class AcpChatSessionService(
     private val executor: AcpExecutor = CliAcpExecutor(project)
     private val protocolOrchestrator = AcpProtocolOrchestrator()
     private val lock = Any()
-    private val messages: MutableList<ChatMessage> = mutableListOf(
-        ChatMessage(ChatRole.SYSTEM, "ACP-only chat initialized."),
-    )
+    private val messages: MutableList<ChatMessage> = mutableListOf()
     @Volatile private var activeRequest: Future<*>? = null
     @Volatile private var requestRunning: Boolean = false
     @Volatile private var cancelRequested: Boolean = false
+    private val runCounter = AtomicLong(0L)
+    @Volatile private var activeRunId: Long = 0L
 
     fun getMessages(): List<ChatMessage> = synchronized(lock) { messages.toList() }
     fun isRequestRunning(): Boolean = requestRunning
@@ -37,7 +39,9 @@ class AcpChatSessionService(
         synchronized(lock) {
             messages.clear()
             protocolOrchestrator.reset()
-            messages += ChatMessage(ChatRole.SYSTEM, "Chat cleared.")
+            if (isDebugToolEventsEnabled()) {
+                messages += ChatMessage(ChatRole.SYSTEM, "Chat cleared.")
+            }
         }
     }
 
@@ -60,7 +64,9 @@ class AcpChatSessionService(
 
         synchronized(lock) {
             if (requestRunning) {
-                messages += ChatMessage(ChatRole.SYSTEM, "Request is already running. Stop it first.")
+                if (isDebugToolEventsEnabled()) {
+                    messages += ChatMessage(ChatRole.SYSTEM, "Request is already running. Stop it first.")
+                }
                 val snapshot = messages.toList()
                 onUpdate(snapshot)
                 onComplete(snapshot)
@@ -69,25 +75,42 @@ class AcpChatSessionService(
             messages += ChatMessage(ChatRole.USER, cleaned)
             requestRunning = true
             cancelRequested = false
+            activeRunId = runCounter.incrementAndGet()
         }
+        val runId = activeRunId
         onUpdate(getMessages())
 
         val submitted = AppExecutorUtil.getAppExecutorService().submit {
             val profile = AcpSettingsState.getInstance().getActiveProfile()
             val result = executor.executePrompt(profile, cleaned) { event ->
                 synchronized(lock) {
+                    if (runId != activeRunId || !requestRunning) {
+                        log.debug("Ignoring late ACP event for stale runId=$runId activeRunId=$activeRunId")
+                        return@executePrompt
+                    }
                     appendEvent(event)
                 }
                 onUpdate(getMessages())
             }
 
             synchronized(lock) {
+                if (runId != activeRunId) {
+                    log.debug("Ignoring completion for stale runId=$runId activeRunId=$activeRunId")
+                    return@synchronized
+                }
                 if (cancelRequested) {
-                    messages += ChatMessage(ChatRole.SYSTEM, "Request cancelled.")
+                    if (isDebugToolEventsEnabled()) {
+                        messages += ChatMessage(ChatRole.SYSTEM, "Request cancelled.")
+                    }
                 } else if (result.isFailure) {
+                    val errorText = if (isTimeoutFailure(result.exceptionOrNull())) {
+                        "Execution timed out. ACP connection was reset, you can retry the request."
+                    } else {
+                        "Execution failed: ${result.exceptionOrNull()?.message ?: "unknown error"}"
+                    }
                     messages += ChatMessage(
                         ChatRole.SYSTEM,
-                        "Execution failed: ${result.exceptionOrNull()?.message ?: "unknown error"}",
+                        errorText,
                     )
                 }
                 requestRunning = false
@@ -112,6 +135,7 @@ class AcpChatSessionService(
                 false
             } else {
                 cancelRequested = true
+                activeRunId = runCounter.incrementAndGet()
                 true
             }
         }
@@ -126,7 +150,9 @@ class AcpChatSessionService(
         }
         if (!hasPending) {
             synchronized(lock) {
-                messages += ChatMessage(ChatRole.SYSTEM, "Interaction is not pending: $requestId")
+                if (isDebugToolEventsEnabled()) {
+                    messages += ChatMessage(ChatRole.SYSTEM, "Interaction is not pending: $requestId")
+                }
             }
             return
         }
@@ -151,10 +177,13 @@ class AcpChatSessionService(
         synchronized(lock) {
             requestRunning = false
             cancelRequested = false
+            activeRunId = runCounter.incrementAndGet()
             activeRequest = null
             protocolOrchestrator.reset()
             messages.clear()
-            messages += ChatMessage(ChatRole.SYSTEM, "ACP session closed.")
+            if (isDebugToolEventsEnabled()) {
+                messages += ChatMessage(ChatRole.SYSTEM, "ACP session closed.")
+            }
         }
     }
 
@@ -167,4 +196,19 @@ class AcpChatSessionService(
         cancelActiveRequest()
         executor.close()
     }
+
+    private fun isTimeoutFailure(error: Throwable?): Boolean {
+        if (error == null) return false
+        if (error is TimeoutCancellationException) return true
+        var current: Throwable? = error
+        while (current != null) {
+            if (current is TimeoutCancellationException) return true
+            val msg = current.message?.lowercase().orEmpty()
+            if ("timed out" in msg || "timeout" in msg) return true
+            current = current.cause
+        }
+        return false
+    }
+
+    private fun isDebugToolEventsEnabled(): Boolean = AcpSettingsState.getInstance().getActiveProfile().debugToolEvents
 }

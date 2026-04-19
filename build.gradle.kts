@@ -1,6 +1,7 @@
 plugins {
     kotlin("jvm") version "2.2.20"
-    id("org.jetbrains.intellij.platform") version "2.2.1"
+    kotlin("plugin.compose") version "2.2.20"
+    id("org.jetbrains.intellij.platform") version "2.13.1"
 }
 
 group = "io.vladislav.acpchat"
@@ -8,6 +9,7 @@ version = "0.1.2"
 val pluginVersion = version.toString()
 
 repositories {
+    google()
     mavenCentral()
     intellijPlatform {
         defaultRepositories()
@@ -16,6 +18,12 @@ repositories {
 
 dependencies {
     implementation("com.agentclientprotocol:acp-jvm:0.16.5")
+    implementation("org.jetbrains.compose.runtime:runtime:1.8.0")
+    implementation("org.jetbrains.compose.foundation:foundation:1.8.0")
+    implementation("org.jetbrains.compose.ui:ui:1.8.0")
+    implementation("org.jetbrains.compose.ui:ui-text:1.8.0")
+    runtimeOnly(composeDesktopRuntimeArtifact())
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
 
     intellijPlatform {
         intellijIdeaUltimate("2025.1.7")
@@ -72,4 +80,19 @@ tasks {
     named("buildSearchableOptions") {
         enabled = false
     }
+}
+
+fun composeDesktopRuntimeArtifact(): String {
+    val osName = System.getProperty("os.name").lowercase()
+    val osArch = System.getProperty("os.arch").lowercase()
+    val suffix = when {
+        osName.contains("mac") && (osArch.contains("aarch64") || osArch.contains("arm64")) -> "macos-arm64"
+        osName.contains("mac") -> "macos-x64"
+        osName.contains("win") && (osArch.contains("aarch64") || osArch.contains("arm64")) -> "windows-arm64"
+        osName.contains("win") -> "windows-x64"
+        osName.contains("linux") && (osArch.contains("aarch64") || osArch.contains("arm64")) -> "linux-arm64"
+        osName.contains("linux") -> "linux-x64"
+        else -> error("Unsupported OS/arch for Compose Desktop runtime: $osName / $osArch")
+    }
+    return "org.jetbrains.skiko:skiko-awt-runtime-$suffix:0.9.4"
 }
