@@ -1,5 +1,6 @@
 package com.example.ideaai.acp.settings
 
+import com.example.ideaai.acp.mcp.AcpMcpAvailability
 import com.example.ideaai.acp.session.AcpChatSessionService
 import com.intellij.openapi.components.serviceIfCreated
 import com.intellij.openapi.options.Configurable
@@ -20,6 +21,7 @@ class AcpSettingsConfigurable : Configurable {
     private val timeoutField = JTextField()
     private val enabledBox = JCheckBox("Enabled")
     private val debugToolEventsBox = JCheckBox("Debug tool events (show detailed tool_call/tool_update)")
+    private val mcpStatusLabel = JLabel()
 
     override fun getDisplayName(): String = "ACP Runners"
 
@@ -51,8 +53,9 @@ class AcpSettingsConfigurable : Configurable {
 
         panel.add(enabledBox, c.withRowCol(5, 1, 1.0))
         panel.add(debugToolEventsBox, c.withRowCol(6, 1, 1.0))
+        panel.add(mcpStatusLabel, c.withRowCol(7, 1, 1.0))
 
-        panel.add(JPanel(), c.withRowCol(7, 1, 1.0).apply { weighty = 1.0 })
+        panel.add(JPanel(), c.withRowCol(8, 1, 1.0).apply { weighty = 1.0 })
 
         reset()
         return panel
@@ -96,6 +99,7 @@ class AcpSettingsConfigurable : Configurable {
         timeoutField.text = profile.timeoutSeconds.toString()
         enabledBox.isSelected = profile.enabled
         debugToolEventsBox.isSelected = profile.debugToolEvents
+        mcpStatusLabel.text = AcpMcpAvailability.statusText()
     }
 
     private fun GridBagConstraints.withCol(col: Int, wx: Double): GridBagConstraints =

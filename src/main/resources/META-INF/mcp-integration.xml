@@ -1,0 +1,5 @@
+<idea-plugin>
+    <extensions defaultExtensionNs="com.intellij">
+        <!-- MCP Server integration hooks will be registered here. -->
+    </extensions>
+</idea-plugin>

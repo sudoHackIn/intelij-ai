@@ -20,6 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -44,8 +45,10 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -55,6 +58,7 @@ import com.example.ideaai.acp.model.ToolBlockPayload
 import com.example.ideaai.acp.model.ToolCallPhase
 import com.example.ideaai.acp.model.ToolKind
 import com.example.ideaai.acp.model.WriteDiffPayload
+import com.example.ideaai.acp.mcp.AcpMcpAvailability
 import com.example.ideaai.acp.session.AcpChatSessionService
 import com.example.ideaai.acp.settings.AcpSettingsState
 import com.example.ideaai.acp.tooling.AcpToolActionService
@@ -139,6 +143,8 @@ class AcpComposeChatPanel(
     private fun createComposeContent(): @Composable () -> Unit = {
         AcpComposeScreen(
             session = session,
+            mcpAvailable = AcpMcpAvailability.isMcpAvailable(),
+            mcpStatusText = AcpMcpAvailability.statusText(),
             openFile = ::openFileInEditor,
             openDiff = { toolActionService.openWriteDiff(it) },
         )
@@ -148,6 +154,8 @@ class AcpComposeChatPanel(
 @Composable
 private fun AcpComposeScreen(
     session: AcpChatSessionService,
+    mcpAvailable: Boolean,
+    mcpStatusText: String,
     openFile: (String) -> Unit,
     openDiff: (String) -> Unit,
 ) {
@@ -237,6 +245,15 @@ private fun AcpComposeScreen(
 
         Spacer(modifier = Modifier.height(6.dp))
 
+        if (!mcpAvailable) {
+            AppText(
+                text = mcpStatusText,
+                color = colors.warningText,
+                fontSize = 12.sp,
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+
         if (debugEnabled && pipelineTrace.isNotEmpty()) {
             PipelinePanel(
                 trace = pipelineTrace.takeLast(160),
@@ -247,40 +264,45 @@ private fun AcpComposeScreen(
             Spacer(modifier = Modifier.height(8.dp))
         }
 
-        LazyColumn(
-            state = listState,
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .background(colors.surface, RoundedCornerShape(10.dp))
-                .border(1.dp, colors.border, RoundedCornerShape(10.dp))
-                .padding(6.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            itemsIndexed(visibleMessages) { idx, entry ->
-                val message = entry.second
-                ChatMessageItem(
-                    message = message,
-                    isLast = idx == visibleMessages.lastIndex,
-                    pending = pending,
-                    colors = colors,
-                    debugEnabled = debugEnabled,
-                    openFile = openFile,
-                    openDiff = openDiff,
-                    onRespondInteraction = { requestId, optionId ->
-                        session.respondUserInput(requestId, optionId)
-                        messages = session.getMessages()
-                    },
-                )
-            }
-            if (pending) {
-                item {
-                    ThinkingRow(colors)
+        if (visibleMessages.isNotEmpty() || pending) {
+            SelectionContainer {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .background(colors.surface, RoundedCornerShape(10.dp))
+                        .border(1.dp, colors.border, RoundedCornerShape(10.dp))
+                        .padding(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    itemsIndexed(visibleMessages) { idx, entry ->
+                        val message = entry.second
+                        ChatMessageItem(
+                            message = message,
+                            isLast = idx == visibleMessages.lastIndex,
+                            pending = pending,
+                            colors = colors,
+                            debugEnabled = debugEnabled,
+                            openFile = openFile,
+                            openDiff = openDiff,
+                            onRespondInteraction = { requestId, optionId ->
+                                session.respondUserInput(requestId, optionId)
+                                messages = session.getMessages()
+                            },
+                        )
+                    }
+                    if (pending) {
+                        item {
+                            ThinkingRow(colors)
+                        }
+                    }
                 }
             }
+            Spacer(modifier = Modifier.height(6.dp))
+        } else {
+            Spacer(modifier = Modifier.weight(1f))
         }
-
-        Spacer(modifier = Modifier.height(6.dp))
 
         Column(
             modifier = Modifier
@@ -344,6 +366,7 @@ private fun PipelinePanel(trace: List<String>, expanded: Boolean, onToggle: () -
         }
         if (expanded) {
             Spacer(Modifier.height(6.dp))
+            val scroll = rememberScrollState()
             val formatted = remember(trace) {
                 trace.joinToString("\n") { line ->
                     val trimmed = line.trim()
@@ -362,9 +385,9 @@ private fun PipelinePanel(trace: List<String>, expanded: Boolean, onToggle: () -
                     .fillMaxWidth()
                     .height(130.dp)
                     .background(colors.inputBg, RoundedCornerShape(8.dp))
+                    .verticalScroll(scroll)
                     .padding(8.dp),
             ) {
-                val scroll = rememberScrollState()
                 val density = LocalDensity.current
                 AppText(
                     text = formatted,
@@ -372,7 +395,6 @@ private fun PipelinePanel(trace: List<String>, expanded: Boolean, onToggle: () -
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
                     lineHeight = with(density) { 14.dp.toSp() },
-                    modifier = Modifier.verticalScroll(scroll),
                 )
             }
         }
@@ -736,11 +758,14 @@ private fun ReadToolInlineChip(
             modifier = Modifier
                 .background(colors.chipBg, RoundedCornerShape(8.dp))
                 .border(1.dp, colors.chipBorder, RoundedCornerShape(8.dp))
-                .clickable { openFile(path) }
                 .padding(horizontal = 10.dp, vertical = 4.dp),
         ) {
-            AppText(text = fileName, color = colors.textPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+            SelectionContainer {
+                AppText(text = fileName, color = colors.textPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+            }
         }
+        Spacer(Modifier.weight(1f))
+        FlatActionButton("Open", enabled = true, colors = colors, compact = true) { openFile(path) }
     }
 }
 
@@ -776,13 +801,14 @@ private fun WriteDiffCard(
         ) {
             AppText(text = "⋯", color = colors.info, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
         }
-        AppText(
-            text = fileName,
-            color = colors.link,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.clickable { openFile(diff.path) },
-        )
+        SelectionContainer {
+            AppText(
+                text = fileName,
+                color = colors.link,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+            )
+        }
         diff.addedLines?.let { added ->
             Box(
                 modifier = Modifier
@@ -794,27 +820,98 @@ private fun WriteDiffCard(
             }
         }
         Spacer(Modifier.weight(1f))
+        FlatActionButton("Open", enabled = true, colors = colors, compact = true) { openFile(diff.path) }
+        Spacer(Modifier.size(6.dp))
         FlatActionButton("Diff", enabled = true, colors = colors, compact = true) { openDiff(diff.actionId) }
     }
 }
 
 @Composable
 private fun MarkdownMessage(text: String, colors: ChatColors) {
-    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-        parseMarkdownChunks(text).forEach { chunk ->
-            when (chunk) {
-                is MarkdownChunk.TextChunk -> {
-                    if (chunk.text.isNotBlank()) {
+    val blocks = remember(text) { AcpMarkdownParser.parse(text) }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        blocks.forEach { block ->
+            when (block) {
+                is AcpMarkdownParser.Block.Paragraph -> {
                         AppText(
-                            text = buildInlineMarkdown(chunk.text, colors),
+                            text = renderInlines(block.inlines, colors),
                             color = colors.textPrimary,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp,
+                        )
+                }
+
+                is AcpMarkdownParser.Block.Heading -> {
+                    val headingSize = when (block.level) {
+                        1 -> 18.sp
+                        2 -> 16.sp
+                        3 -> 15.sp
+                        4 -> 14.sp
+                        else -> 13.sp
+                    }
+                    AppText(
+                        text = renderInlines(block.inlines, colors),
+                        color = colors.textPrimary,
+                        fontSize = headingSize,
+                        fontWeight = FontWeight.Bold,
+                        lineHeight = (headingSize.value + 2f).sp,
+                    )
+                }
+
+                is AcpMarkdownParser.Block.BlockQuote -> {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(colors.surfaceSoft, RoundedCornerShape(8.dp))
+                            .border(1.dp, colors.border, RoundedCornerShape(8.dp))
+                            .padding(8.dp),
+                    ) {
+                        AppText("│", color = colors.textMuted, fontSize = 13.sp)
+                        Spacer(Modifier.size(6.dp))
+                        AppText(
+                            text = renderInlines(block.inlines, colors),
+                            color = colors.textSecondary,
                             fontSize = 13.sp,
                             lineHeight = 18.sp,
                         )
                     }
                 }
 
-                is MarkdownChunk.CodeChunk -> {
+                is AcpMarkdownParser.Block.UnorderedList -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        block.items.forEach { item ->
+                            Row(verticalAlignment = Alignment.Top) {
+                                AppText("•", color = colors.textPrimary, fontSize = 13.sp)
+                                Spacer(Modifier.size(6.dp))
+                                AppText(
+                                    text = renderInlines(item, colors),
+                                    color = colors.textPrimary,
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                is AcpMarkdownParser.Block.OrderedList -> {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        block.items.forEachIndexed { idx, item ->
+                            Row(verticalAlignment = Alignment.Top) {
+                                AppText("${idx + 1}.", color = colors.textPrimary, fontSize = 13.sp)
+                                Spacer(Modifier.size(6.dp))
+                                AppText(
+                                    text = renderInlines(item, colors),
+                                    color = colors.textPrimary,
+                                    fontSize = 13.sp,
+                                    lineHeight = 18.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                is AcpMarkdownParser.Block.CodeFence -> {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -822,9 +919,9 @@ private fun MarkdownMessage(text: String, colors: ChatColors) {
                             .border(1.dp, colors.border, RoundedCornerShape(8.dp))
                             .padding(8.dp),
                     ) {
-                        if (!chunk.language.isNullOrBlank()) {
+                        if (!block.language.isNullOrBlank()) {
                             AppText(
-                                text = chunk.language,
+                                text = block.language,
                                 color = colors.textMuted,
                                 fontSize = 10.sp,
                                 fontFamily = FontFamily.Monospace,
@@ -832,7 +929,7 @@ private fun MarkdownMessage(text: String, colors: ChatColors) {
                             Spacer(Modifier.height(4.dp))
                         }
                         AppText(
-                            text = chunk.code.trimEnd(),
+                            text = block.code.trimEnd(),
                             color = colors.textPrimary,
                             fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
@@ -840,33 +937,18 @@ private fun MarkdownMessage(text: String, colors: ChatColors) {
                         )
                     }
                 }
+
+                AcpMarkdownParser.Block.HorizontalRule -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(colors.border),
+                    )
+                }
             }
         }
     }
-}
-
-private sealed interface MarkdownChunk {
-    data class TextChunk(val text: String) : MarkdownChunk
-    data class CodeChunk(val language: String?, val code: String) : MarkdownChunk
-}
-
-private fun parseMarkdownChunks(text: String): List<MarkdownChunk> {
-    if (text.isBlank()) return listOf(MarkdownChunk.TextChunk(text))
-    val regex = Regex("(?s)```([\\w+-]*)\\n?(.*?)```")
-    val chunks = mutableListOf<MarkdownChunk>()
-    var start = 0
-    regex.findAll(text).forEach { match ->
-        if (match.range.first > start) {
-            chunks += MarkdownChunk.TextChunk(text.substring(start, match.range.first))
-        }
-        val language = match.groupValues[1].ifBlank { null }
-        chunks += MarkdownChunk.CodeChunk(language = language, code = match.groupValues[2])
-        start = match.range.last + 1
-    }
-    if (start < text.length) {
-        chunks += MarkdownChunk.TextChunk(text.substring(start))
-    }
-    return if (chunks.isEmpty()) listOf(MarkdownChunk.TextChunk(text)) else chunks
 }
 
 private fun normalizeAssistantText(text: String): String {
@@ -876,51 +958,39 @@ private fun normalizeAssistantText(text: String): String {
         .replace(Regex("\n{3,}"), "\n\n")
 }
 
-private fun buildInlineMarkdown(text: String, colors: ChatColors): AnnotatedString {
+private fun renderInlines(inlines: List<AcpMarkdownParser.Inline>, colors: ChatColors): AnnotatedString {
     val builder = AnnotatedString.Builder()
-    var cursor = 0
-    while (cursor < text.length) {
-        when {
-            text.startsWith("**", cursor) -> {
-                val close = text.indexOf("**", startIndex = cursor + 2)
-                if (close > cursor + 1) {
-                    builder.withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                        append(text.substring(cursor + 2, close))
-                    }
-                    cursor = close + 2
-                } else {
-                    builder.append(text[cursor])
-                    cursor++
+    fun appendInline(inline: AcpMarkdownParser.Inline) {
+        when (inline) {
+            is AcpMarkdownParser.Inline.Text -> builder.append(inline.text)
+            is AcpMarkdownParser.Inline.Code -> {
+                builder.withStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Monospace,
+                        background = colors.inlineCodeBg,
+                    ),
+                ) {
+                    append(inline.code)
                 }
             }
-
-            text[cursor] == '`' -> {
-                val close = text.indexOf('`', startIndex = cursor + 1)
-                if (close > cursor + 1) {
-                    builder.withStyle(
-                        SpanStyle(
-                            fontFamily = FontFamily.Monospace,
-                            background = colors.inlineCodeBg,
-                        ),
-                    ) {
-                        append(text.substring(cursor + 1, close))
-                    }
-                    cursor = close + 1
-                } else {
-                    builder.append(text[cursor])
-                    cursor++
+            is AcpMarkdownParser.Inline.Bold -> {
+                builder.withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                    inline.children.forEach(::appendInline)
                 }
             }
-
-            else -> {
-                val nextBold = text.indexOf("**", startIndex = cursor).takeIf { it >= 0 } ?: text.length
-                val nextCode = text.indexOf('`', startIndex = cursor).takeIf { it >= 0 } ?: text.length
-                val next = minOf(nextBold, nextCode)
-                builder.append(text.substring(cursor, next))
-                cursor = next
+            is AcpMarkdownParser.Inline.Italic -> {
+                builder.withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                    inline.children.forEach(::appendInline)
+                }
+            }
+            is AcpMarkdownParser.Inline.Link -> {
+                builder.withStyle(SpanStyle(color = colors.link, textDecoration = TextDecoration.Underline)) {
+                    inline.label.forEach(::appendInline)
+                }
             }
         }
     }
+    inlines.forEach(::appendInline)
     return builder.toAnnotatedString()
 }
 
@@ -1091,6 +1161,9 @@ private data class ChatColors(
     val inlineCodeBg: Color,
     val chipBg: Color,
     val chipBorder: Color,
+    val warningBg: Color,
+    val warningBorder: Color,
+    val warningText: Color,
 )
 
 private fun resolveChatColors(): ChatColors {
@@ -1106,6 +1179,7 @@ private fun resolveChatColors(): ChatColors {
     val good = if (isDark) Color(0xFF4DBA7A) else Color(0xFF1B7F46)
     val bad = if (isDark) Color(0xFFE06C75) else Color(0xFFBA2A36)
     val info = link
+    val warningText = if (isDark) Color(0xFFFFCC66) else Color(0xFF8A4B00)
 
     return ChatColors(
         panelBg = panelBg,
@@ -1128,6 +1202,9 @@ private fun resolveChatColors(): ChatColors {
         inlineCodeBg = inputBg.mix(panelBg, 0.12f),
         chipBg = surface.mix(panelBg, 0.22f),
         chipBorder = border.mix(panelBg, 0.15f),
+        warningBg = surface.mix(Color(0xFFFFB74D), if (isDark) 0.12f else 0.18f),
+        warningBorder = border.mix(Color(0xFFFFB74D), if (isDark) 0.45f else 0.35f),
+        warningText = warningText,
     )
 }
 
