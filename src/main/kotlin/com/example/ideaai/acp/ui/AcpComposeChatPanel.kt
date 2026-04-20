@@ -1,6 +1,9 @@
 package com.example.ideaai.acp.ui
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.VerticalScrollbar
 import androidx.compose.foundation.background
+import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -8,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -48,6 +52,11 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -68,6 +77,9 @@ import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.psi.search.FilenameIndex
+import com.intellij.psi.search.GlobalSearchScope
+import com.intellij.ide.projectView.ProjectView
 import java.awt.BorderLayout
 import java.io.File
 import java.time.Instant
@@ -109,14 +121,25 @@ class AcpComposeChatPanel(
     }
 
     private fun openFileInEditor(path: String) {
-        val file = File(path).let { candidate ->
+        val cleanPath = path.trimEnd('/')
+        val file = File(cleanPath).let { candidate ->
             if (candidate.isAbsolute) candidate else {
                 val base = project.basePath
-                if (base.isNullOrBlank()) candidate else File(base, path)
+                if (base.isNullOrBlank()) candidate else File(base, cleanPath)
             }
         }
-        val virtualFile = LocalFileSystem.getInstance().refreshAndFindFileByIoFile(file) ?: return
-        FileEditorManager.getInstance(project).openFile(virtualFile, true)
+        val virtualFile = LocalFileSystem.getInstance().refreshAndFindFileByIoFile(file)
+            ?: run {
+                val name = cleanPath.substringAfterLast('/')
+                FilenameIndex.getVirtualFilesByName(name, GlobalSearchScope.projectScope(project))
+                    .firstOrNull()
+            }
+            ?: return
+        if (virtualFile.isDirectory) {
+            ProjectView.getInstance(project).select(null, virtualFile, true)
+        } else {
+            FileEditorManager.getInstance(project).openFile(virtualFile, true)
+        }
     }
 
     private fun createComposeComponent(): JComponent? {
@@ -207,7 +230,7 @@ private fun AcpComposeScreen(
         messages = session.getMessages()
     }
 
-    LaunchedEffect(visibleMessages.size, pending) {
+    LaunchedEffect(visibleMessages.size) {
         val target = visibleMessages.lastIndex + if (pending) 1 else 0
         if (target >= 0) {
             listState.animateScrollToItem(target)
@@ -265,38 +288,42 @@ private fun AcpComposeScreen(
         }
 
         if (visibleMessages.isNotEmpty() || pending) {
-            SelectionContainer {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .background(colors.surface, RoundedCornerShape(10.dp))
-                        .border(1.dp, colors.border, RoundedCornerShape(10.dp))
-                        .padding(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    itemsIndexed(visibleMessages) { idx, entry ->
-                        val message = entry.second
-                        ChatMessageItem(
-                            message = message,
-                            isLast = idx == visibleMessages.lastIndex,
-                            pending = pending,
-                            colors = colors,
-                            debugEnabled = debugEnabled,
-                            openFile = openFile,
-                            openDiff = openDiff,
-                            onRespondInteraction = { requestId, optionId ->
-                                session.respondUserInput(requestId, optionId)
-                                messages = session.getMessages()
-                            },
-                        )
-                    }
-                    if (pending) {
-                        item {
-                            ThinkingRow(colors)
+            SelectionContainer(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(vertical = 2.dp)
+                            .padding(end = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        itemsIndexed(visibleMessages) { idx, entry ->
+                            val message = entry.second
+                            ChatMessageItem(
+                                message = message,
+                                isLast = idx == visibleMessages.lastIndex,
+                                pending = pending,
+                                colors = colors,
+                                debugEnabled = debugEnabled,
+                                openFile = openFile,
+                                openDiff = openDiff,
+                                onRespondInteraction = { requestId, optionId ->
+                                    session.respondUserInput(requestId, optionId)
+                                    messages = session.getMessages()
+                                },
+                            )
+                        }
+                        if (pending) {
+                            item {
+                                ThinkingRow(colors)
+                            }
                         }
                     }
+                    VerticalScrollbar(
+                        adapter = rememberScrollbarAdapter(listState),
+                        modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
+                    )
                 }
             }
             Spacer(modifier = Modifier.height(6.dp))
@@ -305,11 +332,7 @@ private fun AcpComposeScreen(
         }
 
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(colors.surface, RoundedCornerShape(10.dp))
-                .border(1.dp, colors.border, RoundedCornerShape(10.dp))
-                .padding(6.dp),
+            modifier = Modifier.fillMaxWidth(),
         ) {
             BasicTextField(
                 value = inputValue,
@@ -319,9 +342,9 @@ private fun AcpComposeScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(72.dp)
-                    .background(colors.inputBg, RoundedCornerShape(8.dp))
-                    .border(1.dp, if (inputFocused) colors.info else colors.border, RoundedCornerShape(8.dp))
-                    .padding(6.dp)
+                    .background(colors.surface, RoundedCornerShape(10.dp))
+                    .border(1.dp, if (inputFocused) colors.info else colors.border, RoundedCornerShape(10.dp))
+                    .padding(8.dp)
                     .onFocusChanged { inputFocused = it.isFocused }
                     .onPreviewKeyEvent { evt ->
                         if (evt.type == KeyEventType.KeyDown && evt.key == Key.Enter && !evt.isShiftPressed) {
@@ -380,22 +403,34 @@ private fun PipelinePanel(trace: List<String>, expanded: Boolean, onToggle: () -
                     "[$ts] ${trimmed.substring(close + 1).trim()}"
                 }
             }
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(130.dp)
-                    .background(colors.inputBg, RoundedCornerShape(8.dp))
-                    .verticalScroll(scroll)
-                    .padding(8.dp),
-            ) {
-                val density = LocalDensity.current
-                AppText(
-                    text = formatted,
-                    color = colors.textSecondary,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    lineHeight = with(density) { 14.dp.toSp() },
-                )
+            SelectionContainer {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(130.dp)
+                        .background(colors.inputBg, RoundedCornerShape(8.dp)),
+                ) {
+                    val density = LocalDensity.current
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(scroll)
+                            .padding(8.dp)
+                            .padding(end = 8.dp),
+                    ) {
+                        AppText(
+                            text = formatted,
+                            color = colors.textSecondary,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = with(density) { 14.dp.toSp() },
+                        )
+                    }
+                    VerticalScrollbar(
+                        adapter = rememberScrollbarAdapter(scroll),
+                        modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight(),
+                    )
+                }
             }
         }
     }
@@ -432,7 +467,7 @@ private fun ChatMessageItem(
             AppText(text = message.text, color = colors.textPrimary, fontSize = 13.sp)
         }
         ChatRole.ASSISTANT -> PlainMessageBlock {
-            MarkdownMessage(text = normalizeAssistantText(message.text), colors = colors)
+            MarkdownMessage(text = normalizeAssistantText(message.text), colors = colors, onLinkClick = openFile)
             if (pending && isLast) {
                 Spacer(Modifier.height(4.dp))
                 AppText(text = "▍", color = colors.info, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
@@ -483,6 +518,7 @@ private fun ToolMessageCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .animateContentSize()
             .background(colors.toolCard, RoundedCornerShape(10.dp))
             .border(1.dp, colors.border, RoundedCornerShape(10.dp))
             .padding(8.dp),
@@ -827,18 +863,19 @@ private fun WriteDiffCard(
 }
 
 @Composable
-private fun MarkdownMessage(text: String, colors: ChatColors) {
+private fun MarkdownMessage(text: String, colors: ChatColors, onLinkClick: (String) -> Unit) {
     val blocks = remember(text) { AcpMarkdownParser.parse(text) }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         blocks.forEach { block ->
             when (block) {
                 is AcpMarkdownParser.Block.Paragraph -> {
-                        AppText(
-                            text = renderInlines(block.inlines, colors),
-                            color = colors.textPrimary,
-                            fontSize = 13.sp,
-                            lineHeight = 18.sp,
-                        )
+                    MarkdownText(
+                        text = renderInlines(block.inlines, colors),
+                        color = colors.textPrimary,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        onLinkClick = onLinkClick,
+                    )
                 }
 
                 is AcpMarkdownParser.Block.Heading -> {
@@ -849,12 +886,13 @@ private fun MarkdownMessage(text: String, colors: ChatColors) {
                         4 -> 14.sp
                         else -> 13.sp
                     }
-                    AppText(
+                    MarkdownText(
                         text = renderInlines(block.inlines, colors),
                         color = colors.textPrimary,
                         fontSize = headingSize,
                         fontWeight = FontWeight.Bold,
                         lineHeight = (headingSize.value + 2f).sp,
+                        onLinkClick = onLinkClick,
                     )
                 }
 
@@ -868,11 +906,12 @@ private fun MarkdownMessage(text: String, colors: ChatColors) {
                     ) {
                         AppText("│", color = colors.textMuted, fontSize = 13.sp)
                         Spacer(Modifier.size(6.dp))
-                        AppText(
+                        MarkdownText(
                             text = renderInlines(block.inlines, colors),
                             color = colors.textSecondary,
                             fontSize = 13.sp,
                             lineHeight = 18.sp,
+                            onLinkClick = onLinkClick,
                         )
                     }
                 }
@@ -883,11 +922,12 @@ private fun MarkdownMessage(text: String, colors: ChatColors) {
                             Row(verticalAlignment = Alignment.Top) {
                                 AppText("•", color = colors.textPrimary, fontSize = 13.sp)
                                 Spacer(Modifier.size(6.dp))
-                                AppText(
+                                MarkdownText(
                                     text = renderInlines(item, colors),
                                     color = colors.textPrimary,
                                     fontSize = 13.sp,
                                     lineHeight = 18.sp,
+                                    onLinkClick = onLinkClick,
                                 )
                             }
                         }
@@ -900,11 +940,12 @@ private fun MarkdownMessage(text: String, colors: ChatColors) {
                             Row(verticalAlignment = Alignment.Top) {
                                 AppText("${idx + 1}.", color = colors.textPrimary, fontSize = 13.sp)
                                 Spacer(Modifier.size(6.dp))
-                                AppText(
+                                MarkdownText(
                                     text = renderInlines(item, colors),
                                     color = colors.textPrimary,
                                     fontSize = 13.sp,
                                     lineHeight = 18.sp,
+                                    onLinkClick = onLinkClick,
                                 )
                             }
                         }
@@ -958,16 +999,45 @@ private fun normalizeAssistantText(text: String): String {
         .replace(Regex("\n{3,}"), "\n\n")
 }
 
+private val pathRegex = Regex("""\.?[a-zA-Z0-9_\-]+(?:\.[a-zA-Z0-9]{1,10})?(?:/\.?[a-zA-Z0-9_.\-]+)*/?""")
+private val codeExtensions = setOf(
+    "kt", "java", "py", "js", "ts", "tsx", "jsx", "go", "rs", "rb", "php", "cs", "cpp", "c", "h",
+    "md", "txt", "json", "yaml", "yml", "toml", "xml", "html", "css", "sh", "gradle", "properties",
+    "sql", "proto", "swift", "dart", "gradle.kts", "lock", "env", "gitignore",
+)
+
+private fun isLikelyPath(s: String): Boolean {
+    if ('/' in s) return true
+    val ext = s.substringAfterLast('.', "").lowercase()
+    return ext in codeExtensions
+}
+
+private fun appendTextWithPaths(builder: AnnotatedString.Builder, text: String, colors: ChatColors) {
+    var last = 0
+    pathRegex.findAll(text).forEach { match ->
+        val path = match.value
+        if (!isLikelyPath(path)) return@forEach
+        if (match.range.first > last) builder.append(text.substring(last, match.range.first))
+        val start = builder.length
+        builder.withStyle(SpanStyle(color = colors.link, textDecoration = TextDecoration.Underline)) {
+            append(path)
+        }
+        builder.addStringAnnotation(tag = "URL", annotation = path, start = start, end = builder.length)
+        last = match.range.last + 1
+    }
+    if (last < text.length) builder.append(text.substring(last))
+}
+
 private fun renderInlines(inlines: List<AcpMarkdownParser.Inline>, colors: ChatColors): AnnotatedString {
     val builder = AnnotatedString.Builder()
     fun appendInline(inline: AcpMarkdownParser.Inline) {
         when (inline) {
-            is AcpMarkdownParser.Inline.Text -> builder.append(inline.text)
+            is AcpMarkdownParser.Inline.Text -> appendTextWithPaths(builder, inline.text, colors)
             is AcpMarkdownParser.Inline.Code -> {
                 builder.withStyle(
                     SpanStyle(
                         fontFamily = FontFamily.Monospace,
-                        background = colors.inlineCodeBg,
+                        color = colors.info,
                     ),
                 ) {
                     append(inline.code)
@@ -984,9 +1054,11 @@ private fun renderInlines(inlines: List<AcpMarkdownParser.Inline>, colors: ChatC
                 }
             }
             is AcpMarkdownParser.Inline.Link -> {
+                val linkStart = builder.length
                 builder.withStyle(SpanStyle(color = colors.link, textDecoration = TextDecoration.Underline)) {
                     inline.label.forEach(::appendInline)
                 }
+                builder.addStringAnnotation(tag = "URL", annotation = inline.url, start = linkStart, end = builder.length)
             }
         }
     }
@@ -1137,6 +1209,47 @@ private fun AppText(
             fontFamily = fontFamily,
             lineHeight = lineHeight,
         ),
+    )
+}
+
+@Composable
+private fun MarkdownText(
+    text: AnnotatedString,
+    color: Color,
+    fontSize: androidx.compose.ui.unit.TextUnit,
+    modifier: Modifier = Modifier,
+    fontWeight: FontWeight? = null,
+    lineHeight: androidx.compose.ui.unit.TextUnit = androidx.compose.ui.unit.TextUnit.Unspecified,
+    onLinkClick: (String) -> Unit,
+) {
+    val hasLinks = remember(text) { text.getStringAnnotations("URL", 0, text.length).isNotEmpty() }
+    val layoutResult = remember { mutableStateOf<androidx.compose.ui.text.TextLayoutResult?>(null) }
+    BasicText(
+        text = text,
+        modifier = modifier
+            .then(if (hasLinks) Modifier.pointerHoverIcon(PointerIcon.Hand) else Modifier)
+            .pointerInput(text) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        if (event.type == androidx.compose.ui.input.pointer.PointerEventType.Release) {
+                            val pos = event.changes.firstOrNull()?.position ?: continue
+                            layoutResult.value?.let { layout ->
+                                val offset = layout.getOffsetForPosition(pos)
+                                text.getStringAnnotations("URL", offset, offset)
+                                    .firstOrNull()?.let { onLinkClick(it.item) }
+                            }
+                        }
+                    }
+                }
+            },
+        style = TextStyle(
+            color = color,
+            fontSize = fontSize,
+            fontWeight = fontWeight,
+            lineHeight = lineHeight,
+        ),
+        onTextLayout = { layoutResult.value = it },
     )
 }
 
